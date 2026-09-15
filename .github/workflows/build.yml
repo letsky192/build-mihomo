@@ -1,0 +1,53 @@
+name: Build
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: MetaCubeX/mihomo
+        ref: Alpha
+
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+        go-version: '1.26'
+
+    - name: Verify Go installation
+      run: go version
+
+    - name: Verify Go env
+      run: go env
+
+    - name: Set variables
+      run: |
+        echo "VERSION=alpha-$(git rev-parse --short HEAD)" >> $GITHUB_ENV
+        echo "BUILDTIME=$(date)" >> $GITHUB_ENV
+        echo "BUILDTAG=-extldflags --static" >> $GITHUB_ENV
+
+    - name: Build core
+      run: |
+        mkdir bin release
+        GOOS=linux GOARCH=amd64 GOAMD64=v3 go build -v -tags "no_tailscale no_zerotier no_easytier no_fake_tcp" -trimpath -ldflags "${BUILDTAG} -X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid=" -o './bin/mihomo-linux-amd64-v3'
+        GOOS=windows GOARCH=amd64 GOAMD64=v3 go build -v -tags "no_tailscale no_zerotier no_easytier no_fake_tcp" -trimpath -ldflags "${BUILDTAG} -X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid=" -o './bin/mihomo-windows-amd64-v3.exe'
+        cd './bin'
+        gzip -c './mihomo-linux-amd64-v3' > "../release/mihomo-linux-amd64-v3-${VERSION}.gz"
+        zip -r "../release/mihomo-windows-amd64-v3-${VERSION}.zip" './mihomo-windows-amd64-v3.exe'
+
+    - name: Delete current release assets
+      uses: 8Mi-Tech/delete-release-assets-action@main
+      with:
+        tag: Prerelease
+        deleteOnlyFromDrafts: false
+
+    - name: Upload Prerelease
+      if: ${{ success() }}
+      uses: softprops/action-gh-release@v3
+      with:
+        files: release/*
+        prerelease: true
+        tag_name: Prerelease
