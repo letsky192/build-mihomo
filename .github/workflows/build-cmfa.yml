@@ -1,0 +1,186 @@
+name: Build CMFA
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GO_BUILD_TAGS: foss,with_gvisor,cmfa,no_fake_tcp,no_naive,no_tailscale,no_zerotier,no_easytier
+    steps:
+    - name: Checkout CMFA and its locked mihomo submodule
+      uses: actions/checkout@v7
+      with:
+        repository: MetaCubeX/ClashMetaForAndroid
+        ref: update-dependencies
+        path: cmfa
+
+    - name: Initialize CMFA submodules
+      working-directory: cmfa
+      run: git submodule update --init --recursive
+
+    - name: Set up Java
+      uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: 21
+
+    - name: Set up Gradle
+      uses: gradle/actions/setup-gradle@v6
+
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-download-base-url: https://github.com/MetaCubeX/go/releases/download/build
+        go-version: '1.26'
+        cache-dependency-path: |
+          cmfa/core/src/foss/golang/go.sum
+          cmfa/core/src/main/golang/go.sum
+          cmfa/core/src/foss/golang/clash/go.sum
+
+    - name: Apply Android patches to Go
+      working-directory: cmfa
+      run: |
+        cd "$(go env GOROOT)"
+        for patch_file in "$GITHUB_WORKSPACE"/cmfa/.github/patch/*.patch; do
+          patch --verbose -p 1 < "$patch_file"
+        done
+
+    - name: Configure arm64 build, native library packaging and mihomo tags
+      working-directory: cmfa
+      run: |
+        python3 - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+
+        core = Path("core/build.gradle.kts")
+        text = core.read_text()
+        original_tags = 'tags.set(listOf("foss","with_gvisor","cmfa"))'
+        tags = ", ".join(json.dumps(tag) for tag in os.environ["GO_BUILD_TAGS"].split(","))
+        trimmed_tags = f"tags.set(listOf({tags}))"
+        if text.count(original_tags) != 2:
+            raise SystemExit("Expected alpha and meta Go tag declarations in core/build.gradle.kts")
+        core.write_text(text.replace(original_tags, trimmed_tags))
+
+        root_build = Path("build.gradle.kts")
+        text = root_build.read_text()
+        replacements = {
+            # Android 6.0+ can load uncompressed native libraries directly from the APK.
+            'minSdk = 21':
+                'minSdk = 23',
+            'packagingOptions {':
+                'packagingOptions {\n                jniLibs.useLegacyPackaging = false',
+            # A single ABI needs no APK splits. AGP rejects active splits with ndk.abiFilters.
+            'abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")':
+                'abiFilters += listOf("arm64-v8a")',
+            'abiFilters("arm64-v8a", "armeabi-v7a", "x86", "x86_64")':
+                'abiFilters("arm64-v8a")',
+            'isEnable = true':
+                'isEnable = false',
+            'isUniversalApk = true':
+                'isUniversalApk = false',
+        }
+        for old, new in replacements.items():
+            if text.count(old) != 1:
+                raise SystemExit(f"Expected one build setting in build.gradle.kts: {old}")
+            text = text.replace(old, new)
+        root_build.write_text(text)
+        PY
+
+    - name: Update CA certificates
+      working-directory: cmfa
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ca-certificates
+        sudo update-ca-certificates
+        cp -f /etc/ssl/certs/ca-certificates.crt core/src/foss/golang/clash/component/ca/ca-certificates.crt
+
+    - name: Configure APK signing
+      working-directory: cmfa
+      env:
+        SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+        SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+      run: |
+        python3 -c 'import base64, os; open("release.keystore", "wb").write(base64.b64decode(os.environ["SIGNING_KEYSTORE_BASE64"]))'
+        {
+          printf 'keystore.password=%s\n' "$SIGNING_STORE_PASSWORD"
+          printf 'key.alias=%s\n' "$SIGNING_KEY_ALIAS"
+          printf 'key.password=%s\n' "$SIGNING_KEY_PASSWORD"
+        } > signing.properties
+
+    - name: Build AlphaRelease
+      working-directory: cmfa
+      run: ./gradlew --no-daemon app:assembleAlphaRelease
+
+    - name: Verify AlphaRelease APK
+      id: verify
+      shell: python3 {0}
+      run: |
+        import os
+        import re
+        import subprocess
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from zipfile import ZIP_STORED, ZipFile
+
+        apks = list(Path("cmfa/app/build/outputs/apk/alpha/release").glob("*.apk"))
+        if len(apks) != 1:
+            raise SystemExit(f"Expected one AlphaRelease APK, found {apks}")
+        apk = apks[0]
+
+        with ZipFile(apk) as archive:
+            libs = [entry for entry in archive.infolist()
+                    if entry.filename.startswith("lib/") and entry.filename.endswith(".so")]
+            required = {"lib/arm64-v8a/libclash.so", "lib/arm64-v8a/libbridge.so"}
+            missing = required - {entry.filename for entry in libs}
+            if missing:
+                raise SystemExit(f"Missing native libraries: {sorted(missing)}")
+            for entry in libs:
+                name = entry.filename
+                if not name.startswith("lib/arm64-v8a/") or entry.compress_type != ZIP_STORED:
+                    raise SystemExit(f"Expected an uncompressed arm64-v8a library: {name}")
+                with archive.open(entry) as lib:
+                    header = lib.read(20)
+                    # ELF64, little-endian, EM_AARCH64.
+                    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
+                        raise SystemExit(f"Not an arm64 ELF library: {name}")
+
+            with TemporaryDirectory() as temporary:
+                core = archive.extract("lib/arm64-v8a/libclash.so", temporary)
+                info = subprocess.check_output(["go", "version", "-m", core], text=True)
+        match = re.search(r"^\s*build\s+-tags=(\S+)", info, re.MULTILINE)
+        if not match:
+            raise SystemExit("No Go build tags found in libclash.so")
+        tags = set(match.group(1).split(","))
+        missing = set(os.environ["GO_BUILD_TAGS"].split(",")) - tags
+        if missing:
+            raise SystemExit(f"Missing Go build tags: {sorted(missing)}")
+        print(f"Verified {len(libs)} arm64 libraries and Go tags: {', '.join(sorted(tags))}")
+
+        sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools"
+        tools = max((d for d in sdk.iterdir() if re.fullmatch(r"\d+\.\d+\.\d+", d.name)
+                     and (d / "zipalign").is_file() and (d / "apksigner").is_file()),
+                    key=lambda d: tuple(map(int, d.name.split("."))), default=None)
+        if tools is None:
+            raise SystemExit(f"No Android build-tools with zipalign and apksigner in {sdk}")
+        subprocess.run([tools / "zipalign", "-c", "-P", "16", "4", apk], check=True)
+        subprocess.run([tools / "apksigner", "verify", "--verbose", "--print-certs", apk], check=True)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"apk={apk}", file=output)
+
+    - name: Delete current release assets
+      uses: 8Mi-Tech/delete-release-assets-action@main
+      with:
+        tag: CMFA-Prerelease
+        deleteOnlyFromDrafts: false
+
+    - name: Publish CMFA Prerelease
+      uses: softprops/action-gh-release@v3
+      with:
+        files: ${{ steps.verify.outputs.apk }}
+        fail_on_unmatched_files: true
+        prerelease: true
+        tag_name: CMFA-Prerelease
