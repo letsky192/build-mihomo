@@ -1,0 +1,120 @@
+name: Build CMFA
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout CMFA and its locked mihomo submodule
+      uses: actions/checkout@v7
+      with:
+        repository: MetaCubeX/ClashMetaForAndroid
+        ref: update-dependencies
+        path: cmfa
+
+    - name: Initialize CMFA submodules
+      working-directory: cmfa
+      run: git submodule update --init --recursive
+
+    - name: Set up Java
+      uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: 21
+
+    - name: Set up Gradle
+      uses: gradle/actions/setup-gradle@v6
+
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-download-base-url: https://github.com/MetaCubeX/go/releases/download/build
+        go-version: '1.26'
+
+    - name: Apply Android patches to Go
+      working-directory: cmfa
+      run: |
+        cd "$(go env GOROOT)"
+        for patch_file in "$GITHUB_WORKSPACE"/cmfa/.github/patch/*.patch; do
+          patch --verbose -p 1 < "$patch_file"
+        done
+
+    - name: Configure arm64 build, native library packaging and mihomo tags
+      working-directory: cmfa
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+
+        core = Path("core/build.gradle.kts")
+        text = core.read_text()
+        original_tags = 'tags.set(listOf("foss","with_gvisor","cmfa"))'
+        trimmed_tags = 'tags.set(listOf("foss","with_gvisor","cmfa","no_fake_tcp","no_naive","no_tailscale","no_zerotier","no_easytier"))'
+        if text.count(original_tags) != 2:
+            raise SystemExit("Expected alpha and meta Go tag declarations in core/build.gradle.kts")
+        core.write_text(text.replace(original_tags, trimmed_tags))
+
+        root_build = Path("build.gradle.kts")
+        text = root_build.read_text()
+        replacements = {
+            # Android 6.0+ can load uncompressed native libraries directly from the APK.
+            'minSdk = 21':
+                'minSdk = 23',
+            'packagingOptions {':
+                'packagingOptions {\n                jniLibs.useLegacyPackaging = false',
+            # A single ABI needs no APK splits. AGP rejects active splits with ndk.abiFilters.
+            'abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")':
+                'abiFilters += listOf("arm64-v8a")',
+            'abiFilters("arm64-v8a", "armeabi-v7a", "x86", "x86_64")':
+                'abiFilters("arm64-v8a")',
+            'isEnable = true':
+                'isEnable = false',
+            'isUniversalApk = true':
+                'isUniversalApk = false',
+        }
+        for old, new in replacements.items():
+            if text.count(old) != 1:
+                raise SystemExit(f"Expected one build setting in build.gradle.kts: {old}")
+            text = text.replace(old, new)
+        root_build.write_text(text)
+        PY
+
+    - name: Update CA certificates
+      working-directory: cmfa
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ca-certificates
+        sudo update-ca-certificates
+        cp -f /etc/ssl/certs/ca-certificates.crt core/src/foss/golang/clash/component/ca/ca-certificates.crt
+
+    - name: Configure APK signing
+      working-directory: cmfa
+      env:
+        SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+        SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+      run: |
+        python3 -c 'import base64, os; open("release.keystore", "wb").write(base64.b64decode(os.environ["SIGNING_KEYSTORE_BASE64"]))'
+        {
+          printf 'keystore.password=%s\n' "$SIGNING_STORE_PASSWORD"
+          printf 'key.alias=%s\n' "$SIGNING_KEY_ALIAS"
+          printf 'key.password=%s\n' "$SIGNING_KEY_PASSWORD"
+        } > signing.properties
+
+    - name: Build AlphaRelease
+      working-directory: cmfa
+      run: ./gradlew --no-daemon app:assembleAlphaRelease
+
+    - name: Delete current release assets
+      uses: 8Mi-Tech/delete-release-assets-action@main
+      with:
+        tag: CMFA-Prerelease
+        deleteOnlyFromDrafts: false
+
+    - name: Publish CMFA Prerelease
+      uses: softprops/action-gh-release@v3
+      with:
+        files: cmfa/app/build/outputs/apk/alpha/release/*.apk
+        prerelease: true
+        tag_name: CMFA-Prerelease
